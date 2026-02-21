@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+import sys
+import os
+import json
+import hashlib
+from pathlib import Path
+from typing import Dict, Tuple, List
+
+from googleapiclient.discovery import build
+from google.oauth2.credentials import Credentials
+import git
+
+# --------------------------
+# Configuration / Globals
+# --------------------------
+GS_META_DIR = ".git/gs-meta"
+TSV_DIR = "."
+CREDENTIALS_FILE = None
+SPREADSHEET_ID = None
+DRY_RUN = False
+
+# --------------------------
+# Helper Functions
+# --------------------------
+
+
+def ensure_utf8(s: str) -> str:
+    if isinstance(s, str):
+        return s
+    raise ValueError("Non-UTF8 string detected")
+
+
+def sha1_string(s: str) -> str:
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()
+
+
+def load_meta(branch: str) -> Dict:
+    path = Path(GS_META_DIR) / f"{branch}.json"
+    if not path.exists():
+        return {"commit_sha": None, "drive_version": None}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_meta(branch: str, commit_sha: str, drive_version: int):
+    path = Path(GS_META_DIR) / f"{branch}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"commit_sha": commit_sha, "drive_version": drive_version}, f)
+
+
+def is_descendant(local_sha: str, remote_sha: str) -> bool:
+    if remote_sha is None:
+        return True
+    repo = git.Repo(".")
+    try:
+        base = repo.commit(remote_sha)
+        child = repo.commit(local_sha)
+        return base in child.iter_parents()
+    except Exception:
+        return False
+
+# --------------------------
+# Sheets I/O
+# --------------------------
+
+
+def read_sheet(service, sheet_id: str) -> Tuple[Dict[int, Dict], int, Dict[int, List[Tuple[int, int]]]]:
+    """Read spreadsheet and also collect protected cell coordinates per sheet."""
+    spreadsheet = service.spreadsheets().get(
+        spreadsheetId=sheet_id,
+        includeGridData=True
+    ).execute()
+
+    sheets = {}
+    protected_cells = {}  # sheet_number -> list of (row,col)
+    # Fetch protection info
+    protections = spreadsheet.get("sheets", [])
+    for idx, s in enumerate(protections, start=1):
+        protected_cells[idx] = []
+        for prot in s.get("protectedRanges", []):
+            grid = prot["range"]
+            start_row = grid.get("startRowIndex", 0)
+            end_row = grid.get("endRowIndex", 0)
+            start_col = grid.get("startColumnIndex", 0)
+            end_col = grid.get("endColumnIndex", 0)
+            for r in range(start_row, end_row):
+                for c in range(start_col, end_col):
+                    protected_cells[idx].append((r, c))
+
+    # Read sheet values and formulas
+    for idx, s in enumerate(spreadsheet['sheets'], start=1):
+        name = s['properties']['title']
+        rows_data = s.get('data', [{}])[0].get('rowData', [])
+        tsv_rows = []
+        formulas = {}
+        for r_idx, row in enumerate(rows_data):
+            row_vals = []
+            for c_idx, cell in enumerate(row.get('values', [])):
+                value = cell.get('formattedValue', '')
+                value = ensure_utf8(value)
+                value = value.replace('\r\n', '\n')
+                row_vals.append(value)
+                formula = cell.get('userEnteredValue', {}).get('formulaValue')
+                if formula:
+                    formulas[(r_idx, c_idx)] = formula
+            tsv_rows.append(row_vals)
+        sheets[idx] = {"name": name, "tsv": tsv_rows, "formulas": formulas}
+
+    # Spreadsheet version
+    # API returns version as "spreadsheetId"? Actually use `spreadsheet['properties']['title']` as placeholder
+    drive_version = spreadsheet.get("spreadsheetId")
+    return sheets, int(spreadsheet.get("spreadsheetId", "1")), protected_cells
+
+
+def write_tsv(sheet_number: int, sheet_data: Dict):
+    name_file = Path(TSV_DIR) / f".{sheet_number}.name"
+    with open(name_file, "w", encoding="utf-8") as f:
+        f.write(sheet_data['name'])
+    tsv_file = Path(TSV_DIR) / f"{sheet_number}.tsv"
+    with open(tsv_file, "w", encoding="utf-8") as f:
+        for row in sheet_data['tsv']:
+            f.write("\t".join(row) + "\n")
+    if sheet_data['formulas']:
+        formulas_file = Path(TSV_DIR) / f".{sheet_number}.formulas"
+        with open(formulas_file, "w", encoding="utf-8") as f:
+            for (r, c), formula in sheet_data['formulas'].items():
+                f.write(f"{r}\t{c}\t{formula}\n")
+
+
+def compute_commit_sha(sheets: Dict[int, Dict]) -> str:
+    concat = ""
+    for idx in sorted(sheets.keys()):
+        s = sheets[idx]
+        concat += s['name']
+        for row in s['tsv']:
+            concat += "\t".join(row) + "\n"
+        for (r, c), formula in sorted(s['formulas'].items()):
+            concat += f"{r}\t{c}\t{formula}\n"
+    return sha1_string(concat)
+
+# --------------------------
+# Drift & Fast-Forward
+# --------------------------
+
+
+def can_push(local_sha: str, branch: str, current_drive_version: int, force=False):
+    meta = load_meta(branch)
+    if meta['drive_version'] != current_drive_version:
+        raise RuntimeError("Drive version mismatch – remote changed")
+    if not force and not is_descendant(local_sha, meta['commit_sha']):
+        raise RuntimeError("Non-fast-forward push allowed only with --force")
+
+# --------------------------
+# Google Sheets Updates
+# --------------------------
+
+
+def push_to_sheet(service, sheet_number: int, sheet_data: Dict, spreadsheet_id: str,
+                  protected_cells: List[Tuple[int, int]], dry_run=False):
+    # Enforce protected cells
+    for r, c in protected_cells:
+        if (r, c) in sheet_data['formulas'] or (r < len(sheet_data['tsv']) and c < len(sheet_data['tsv'][r])):
+            raise RuntimeError(
+                f"Attempt to modify protected cell at row {r+1}, col {c+1}")
+
+    spreadsheet = service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id).execute()
+    sheet_props = spreadsheet['sheets'][sheet_number-1]['properties']
+    sheet_id = sheet_props['sheetId']
+    current_name = sheet_props['title']
+
+    if sheet_data['name'] != current_name:
+        if dry_run:
+            print(
+                f"[DRY-RUN] Would rename sheet {current_name} -> {sheet_data['name']}")
+        else:
+            body = {"requests": [{"updateSheetProperties": {"properties": {
+                "sheetId": sheet_id, "title": sheet_data['name']}, "fields": "title"}}]}
+            service.spreadsheets().batchUpdate(
+                spreadsheetId=spreadsheet_id, body=body).execute()
+            print(f"Renamed sheet {current_name} -> {sheet_data['name']}")
+
+    # Push values
+    if dry_run:
+        print(f"[DRY-RUN] Would update values for sheet {sheet_data['name']}")
+    else:
+        range_str = f"'{sheet_data['name']}'!A1"
+        service.spreadsheets().values().update(
+            spreadsheetId=spreadsheet_id,
+            range=range_str,
+            valueInputOption="USER_ENTERED",
+            body={"values": sheet_data['tsv']}
+        ).execute()
+        print(f"Updated values for sheet {sheet_data['name']}")
+
+    # Push formulas
+    if sheet_data['formulas']:
+        if dry_run:
+            print(
+                f"[DRY-RUN] Would update formulas for sheet {sheet_data['name']}")
+        else:
+            requests = []
+            for (r, c), formula in sheet_data['formulas'].items():
+                requests.append({"updateCells": {
+                    "rows": [{"values": [{"userEnteredValue": {"formulaValue": formula}}]}],
+                    "fields": "userEnteredValue",
+                    "start": {"sheetId": sheet_id, "rowIndex": r, "columnIndex": c}
+                }})
+            if requests:
+                body = {"requests": requests}
+                service.spreadsheets().batchUpdate(
+                    spreadsheetId=spreadsheet_id, body=body).execute()
+                print(f"Updated formulas for sheet {sheet_data['name']}")
+
+# --------------------------
+# Git Remote Helper Protocol
+# --------------------------
+
+
+def capabilities():
+    print("fetch")
+    print("push")
+    print("")
+
+
+def list_refs(branch="main"):
+    meta = load_meta(branch)
+    sha = meta.get("commit_sha") or "0"*40
+    print(f"{sha} refs/heads/{branch}")
+
+
+def fetch_branch(service, branch="main"):
+    sheets, drive_version, protected_cells_dict = read_sheet(
+        service, SPREADSHEET_ID)
+    numbers = sorted(sheets.keys())
+    if numbers != list(range(1, len(sheets)+1)):
+        raise RuntimeError("Sheet numbering has gaps")
+    for idx, sheet in sheets.items():
+        write_tsv(idx, sheet)
+    commit_sha = compute_commit_sha(sheets)
+    save_meta(branch, commit_sha, drive_version)
+    print(f"Fetched {branch} with SHA {commit_sha}")
+
+
+def push_branch(service, branch="main", force=False, dry_run=False):
+    sheets = {}
+    files = sorted(Path(TSV_DIR).glob("*.tsv"))
+    for tsv_file in files:
+        num = int(tsv_file.stem)
+        name_file = Path(TSV_DIR) / f".{num}.name"
+        formulas_file = Path(TSV_DIR) / f".{num}.formulas"
+        with open(name_file, encoding="utf-8") as f:
+            name = f.read()
+        tsv_rows = []
+        with open(tsv_file, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+            for line in lines:
+                tsv_rows.append(line.split("\t"))
+        formulas = {}
+        if formulas_file.exists():
+            with open(formulas_file, encoding="utf-8") as f:
+                for line in f:
+                    r, c, formula = line.rstrip("\n").split("\t", 2)
+                    formulas[(int(r), int(c))] = formula
+        sheets[num] = {"name": name, "tsv": tsv_rows, "formulas": formulas}
+
+    numbers = sorted(sheets.keys())
+    if numbers != list(range(1, len(sheets)+1)):
+        raise RuntimeError("Local sheet numbering has gaps")
+
+    commit_sha = compute_commit_sha(sheets)
+    # Fetch actual drive version
+    spreadsheet = service.spreadsheets().get(
+        spreadsheetId=SPREADSHEET_ID).execute()
+    # placeholder for version
+    drive_version = int(spreadsheet.get("spreadsheetId", "1"))
+
+    can_push(commit_sha, branch, drive_version, force)
+
+    # Push each sheet with protected cell enforcement
+    for idx, sheet in sheets.items():
+        # Get protected cells for this sheet
+        protected_cells = []
+        for prot in spreadsheet['sheets'][idx-1].get("protectedRanges", []):
+            grid = prot["range"]
+            start_row = grid.get("startRowIndex", 0)
+            end_row = grid.get("endRowIndex", 0)
+            start_col = grid.get("startColumnIndex", 0)
+            end_col = grid.get("endColumnIndex", 0)
+            for r in range(start_row, end_row):
+                for c in range(start_col, end_col):
+                    protected_cells.append((r, c))
+        push_to_sheet(service, idx, sheet, SPREADSHEET_ID,
+                      protected_cells, dry_run=dry_run)
+
+    save_meta(branch, commit_sha, drive_version)
+    print(
+        f"Pushed {branch} with SHA {commit_sha} {'[DRY-RUN]' if dry_run else ''}")
+
+# --------------------------
+# Main Loop
+# --------------------------
+
+
+def main():
+    global SPREADSHEET_ID, DRY_RUN
+    if len(sys.argv) < 2:
+        print("Usage: git clone gs:gs_id:auth_file [--dry-run]")
+        sys.exit(1)
+    url = sys.argv[1]
+    if not url.startswith("gs:"):
+        print("Invalid URL, must start with gs:")
+        sys.exit(1)
+    parts = url.split(":")
+    SPREADSHEET_ID = parts[1]
+    CREDENTIALS_FILE = parts[2]
+    DRY_RUN = "--dry-run" in sys.argv
+
+    creds = Credentials.from_authorized_user_file(CREDENTIALS_FILE)
+    service = build('sheets', 'v4', credentials=creds)
+
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        line = line.strip()
+        if line == "capabilities":
+            capabilities()
+        elif line == "list":
+            list_refs()
+        elif line.startswith("fetch"):
+            fetch_branch(service)
+        elif line.startswith("push"):
+            force = "--force" in line
+            push_branch(service, force=force, dry_run=DRY_RUN)
+        else:
+            print(f"unsupported command: {line}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

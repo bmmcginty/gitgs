@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import requests
 import sys
 import os
 import json
@@ -8,7 +9,14 @@ from typing import Dict, Tuple, List
 
 from googleapiclient.discovery import build
 from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
 import git
+import json
+import time
+import hashlib
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from google.auth.transport.requests import Request
 
 # --------------------------
 # Configuration / Globals
@@ -18,10 +26,234 @@ TSV_DIR = "."
 CREDENTIALS_FILE = None
 SPREADSHEET_ID = None
 DRY_RUN = False
+#print("running")
 
 # --------------------------
 # Helper Functions
 # --------------------------
+
+
+CONFIG_DIR = Path.home() / ".config" / "gitgs"
+APP_AUTH_FILE = CONFIG_DIR / "auth-app.json"
+
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive.metadata.readonly",
+]
+
+
+DEVICE_AUTH_ENDPOINT = "https://oauth2.googleapis.com/device/code"
+TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+
+
+def _ensure_config_dir():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _load_app_config():
+    if not APP_AUTH_FILE.exists():
+        raise RuntimeError(f"Missing OAuth app config: {APP_AUTH_FILE}")
+
+    with APP_AUTH_FILE.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    if "installed" not in data:
+        raise RuntimeError("auth-app.json must be a Desktop OAuth client JSON.")
+
+    return data["installed"]
+
+
+def _hash_client_id(client_id: str) -> str:
+    return hashlib.sha256(client_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _get_token_path(client_id: str) -> Path:
+    client_hash = _hash_client_id(client_id)
+    return CONFIG_DIR / f"auth-user-{client_hash}.json"
+
+
+def login():
+    """
+    CLI login using InstalledAppFlow.run_console().
+    Stores token as auth-user-<client_id_hash>.json in ~/.config/gitgs
+    """
+    _ensure_config_dir()
+
+    # Load client config
+    if not APP_AUTH_FILE.exists():
+        raise RuntimeError(
+            f"Missing OAuth app config at {APP_AUTH_FILE}. "
+            "Place your Desktop OAuth client JSON there."
+        )
+    with APP_AUTH_FILE.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    if "installed" not in data:
+        raise RuntimeError("auth-app.json must be a Desktop OAuth client JSON.")
+
+    client_config = data["installed"]
+    client_id = client_config["client_id"]
+
+    # Determine user token path
+    client_hash = _hash_client_id(client_id)
+    token_path = CONFIG_DIR / f"auth-user-{client_hash}.json"
+
+    # Create flow
+    flow = InstalledAppFlow.from_client_config(
+        data,
+        scopes=SCOPES,
+    )
+
+    # Headless console-based auth
+    creds = flow.run_console()  # prints URL and asks for code
+
+    # Save token
+    token_path.write_text(creds.to_json(), encoding="utf-8")
+    token_path.chmod(0o600)
+
+    print(f"Authorized. Token saved to {token_path}")
+
+
+def login2():
+    """
+    Performs OAuth Device Flow login.
+    Stores token as:
+        ~/.config/gitgs/auth-user-<client_id_hash>.json
+    """
+
+    _ensure_config_dir()
+    app = _load_app_config()
+
+    client_id = app["client_id"]
+    client_secret = app.get("client_secret")
+
+    client_hash = _hash_client_id(client_id)
+    token_path = CONFIG_DIR / f"auth-user-{client_hash}.json"
+
+    # Step 1: Request device code
+    device_resp = requests.post(
+        DEVICE_AUTH_ENDPOINT,
+        data={
+            "client_id": client_id,
+            "scope": " ".join(SCOPES),
+        },
+    )
+
+    if device_resp.status_code != 200:
+        raise RuntimeError(f"Device code request failed: {device_resp.text}")
+
+    device_data = device_resp.json()
+
+    device_code = device_data["device_code"]
+    user_code = device_data["user_code"]
+    verification_url = device_data["verification_url"]
+    expires_in = device_data["expires_in"]
+    interval = device_data.get("interval", 5)
+
+    print("\n=== Google OAuth Login ===\n")
+    print(f"Visit:\n{verification_url}\n")
+    print(f"Enter code:\n{user_code}\n")
+    print("Waiting for authorization...\n")
+
+    # Step 2: Poll token endpoint
+    start_time = time.time()
+
+    while True:
+        if time.time() - start_time > expires_in:
+            raise RuntimeError("Device authorization expired.")
+
+        time.sleep(interval)
+
+        token_resp = requests.post(
+            TOKEN_ENDPOINT,
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "device_code": device_code,
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            },
+        )
+
+        token_data = token_resp.json()
+
+        if token_resp.status_code == 200:
+            break
+
+        error = token_data.get("error")
+
+        if error == "authorization_pending":
+            continue
+        elif error == "slow_down":
+            interval += 5
+            continue
+        else:
+            raise RuntimeError(f"OAuth error: {token_data}")
+
+    # Step 3: Save token
+    with token_path.open("w", encoding="utf-8") as f:
+        json.dump(token_data, f, indent=2)
+
+    os.chmod(token_path, 0o600)
+
+    print("Authorized.")
+    print(f"Token saved to {token_path}\n")
+
+
+def load_credentials() -> Credentials:
+    """
+    Load user credentials from ~/.config/gitgs.
+    Does NOT refresh automatically.
+    """
+
+    app = _load_app_config()
+    client_id = app["client_id"]
+    client_secret = app["client_secret"]
+
+    token_path = _get_token_path(client_id)
+
+    if not token_path.exists():
+        raise RuntimeError(
+            "No user token found. Run `gitgs login` first."
+        )
+
+    creds = Credentials.from_authorized_user_file(
+        str(token_path),
+        SCOPES,
+    )
+
+    return creds
+
+
+def refresh_credentials(creds: Credentials) -> bool:
+    """
+    Refresh credentials if they expire within 5 minutes.
+    Returns True if refresh occurred, False otherwise.
+    """
+
+    if not creds.refresh_token:
+        raise RuntimeError("No refresh token available.")
+
+    if not creds.expiry:
+        # If expiry missing, force refresh
+        should_refresh = True
+    else:
+        now = datetime.now(timezone.utc)
+        remaining = creds.expiry - now
+        should_refresh = remaining <= timedelta(minutes=5)
+
+    if not should_refresh:
+        return False
+
+    request = Request()
+    creds.refresh(request)
+
+    # Persist refreshed token
+    token_path = _get_token_path(creds.client_id)
+    with token_path.open("w", encoding="utf-8") as f:
+        f.write(creds.to_json())
+
+    token_path.chmod(0o600)
+
+    return True
 
 
 def ensure_utf8(s: str) -> str:
@@ -107,10 +339,7 @@ def read_sheet(service, sheet_id: str) -> Tuple[Dict[int, Dict], int, Dict[int, 
             tsv_rows.append(row_vals)
         sheets[idx] = {"name": name, "tsv": tsv_rows, "formulas": formulas}
 
-    # Spreadsheet version
-    # API returns version as "spreadsheetId"? Actually use `spreadsheet['properties']['title']` as placeholder
-    drive_version = spreadsheet.get("spreadsheetId")
-    return sheets, int(spreadsheet.get("spreadsheetId", "1")), protected_cells
+    return sheets, protected_cells
 
 
 def write_tsv(sheet_number: int, sheet_data: Dict):
@@ -230,9 +459,18 @@ def list_refs(branch="main"):
     print(f"{sha} refs/heads/{branch}")
 
 
-def fetch_branch(service, branch="main"):
-    sheets, drive_version, protected_cells_dict = read_sheet(
-        service, SPREADSHEET_ID)
+def get_drive_version(drive_service, spreadsheet_id: str) -> int:
+    meta = drive_service.files().get(
+        fileId=spreadsheet_id,
+        fields="version"
+    ).execute()
+    return int(meta["version"])
+
+
+def fetch_branch(drive_service, sheets_service, branch="main"):
+    drive_version = get_drive_version(drive_service, SPREADSHEET_ID)
+    sheets, protected_cells_dict = read_sheet(
+        sheets_service, SPREADSHEET_ID)
     numbers = sorted(sheets.keys())
     if numbers != list(range(1, len(sheets)+1)):
         raise RuntimeError("Sheet numbering has gaps")
@@ -243,7 +481,7 @@ def fetch_branch(service, branch="main"):
     print(f"Fetched {branch} with SHA {commit_sha}")
 
 
-def push_branch(service, branch="main", force=False, dry_run=False):
+def push_branch(drive_service, sheets_service, branch="main", force=False, dry_run=False):
     sheets = {}
     files = sorted(Path(TSV_DIR).glob("*.tsv"))
     for tsv_file in files:
@@ -271,10 +509,9 @@ def push_branch(service, branch="main", force=False, dry_run=False):
 
     commit_sha = compute_commit_sha(sheets)
     # Fetch actual drive version
-    spreadsheet = service.spreadsheets().get(
+    spreadsheet = sheets_service.spreadsheets().get(
         spreadsheetId=SPREADSHEET_ID).execute()
-    # placeholder for version
-    drive_version = int(spreadsheet.get("spreadsheetId", "1"))
+    drive_version = get_drive_version(drive_service, SPREADSHEET_ID)
 
     can_push(commit_sha, branch, drive_version, force)
 
@@ -308,17 +545,23 @@ def main():
     if len(sys.argv) < 2:
         print("Usage: git clone gs:gs_id:auth_file [--dry-run]")
         sys.exit(1)
+    if sys.argv[1]=="login":
+        login()
+        sys.exit(0)
     url = sys.argv[1]
-    if not url.startswith("gs:"):
-        print("Invalid URL, must start with gs:")
+    if not url.startswith("gs::"):
+        print("Invalid URL, must start with gs::")
         sys.exit(1)
-    parts = url.split(":")
-    SPREADSHEET_ID = parts[1]
-    CREDENTIALS_FILE = parts[2]
+    parts = url.split("::",1)[1].split(":",1)
+    SPREADSHEET_ID = parts[0]
+    CREDENTIALS_FILE = parts[1]
     DRY_RUN = "--dry-run" in sys.argv
 
-    creds = Credentials.from_authorized_user_file(CREDENTIALS_FILE)
-    service = build('sheets', 'v4', credentials=creds)
+    creds = load_credentials()
+    refresh_credentials(creds)
+
+    sheets_service = build("sheets", "v4", credentials=creds)
+    drive_service = build("drive", "v3", credentials=creds)
 
     while True:
         line = sys.stdin.readline()
@@ -330,10 +573,10 @@ def main():
         elif line == "list":
             list_refs()
         elif line.startswith("fetch"):
-            fetch_branch(service)
+            fetch_branch(drive_service=drive_service, sheets_service=sheets_service)
         elif line.startswith("push"):
             force = "--force" in line
-            push_branch(service, force=force, dry_run=DRY_RUN)
+            push_branch(drive_service=drive_service, sheets_service=sheets_service, force=force, dry_run=DRY_RUN)
         else:
             print(f"unsupported command: {line}", file=sys.stderr)
 

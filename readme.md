@@ -11,6 +11,10 @@ I have reviewed the source code to the best of my ability to ensure its correctn
 
 **Use at your own risk:** I am not responsible for any issues relating to or arising out of your use of this software.
 
+## TODO
+
+Get oauth working with embedded server or via displaying URL.
+
 ## What is it?
 
 Use git to handle and access Google Sheets.
@@ -19,6 +23,8 @@ Simply "clone" a spreadsheet, make changes, commit the changes into git, and pus
 ## Usage
 
 Get service credentials from Google scoped to access gsheets.
+
+Do `git-remote-gs login`.
 
 Take a url like:
 https://docs.google.com/spreadsheets/d/long_id/edit

@@ -1,3 +1,5 @@
 git-python
 google
 googleapiclient
+google_auth_oauthlib
+requests
